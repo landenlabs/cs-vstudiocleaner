@@ -92,7 +92,7 @@ namespace VStudioCleaner_ns
             this.titleBar.Name = "titleBar";
             this.titleBar.Size = new System.Drawing.Size(206, 23);
             this.titleBar.TabIndex = 3;
-            this.titleBar.Text = "VStudio Cleaner v1.4 2009";
+            this.titleBar.Text = "VStudio Cleaner v4.5 2025";
             // 
             // linkLabel1
             // 

@@ -1,5 +1,5 @@
 
-VStudio Cleaner v1.8  2011
+VStudio Cleaner v4.5  2025
 By Dennis Lang 
 
 
@@ -53,7 +53,7 @@ VStudio has the following features:
 	8. The 'located' list can contain both files and directories
 	9. Right click on 'located' files and you can launch DOS cmd.exe, or windows Explorer
 
-Update Dec 2011 (v1.8)
+Update Dec 2011 (v1.4)
 	
 	1. Added color (foreground and background) per filter rule.
 	2. Fixed registry setting/viewing in Windows 7
@@ -61,6 +61,8 @@ Update Dec 2011 (v1.8)
 	4. Place active bookmark name in title bar.
 	5. Add rename pull-down to bookmarks.
 
+Updated Dec 2025 (v.15)
+	1. Updated to support Visual Studio 2026  
 
 
 

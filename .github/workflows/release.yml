@@ -1,0 +1,142 @@
+# Build and publish a GitHub Release when a version tag is pushed.
+# Tags are created by common/set-version.ps1 / set-version.bash  (ex: v4.5.1).
+#
+# Release assets:
+#   VStudioCleaner-X.Y.Z-portable.zip   unzip & run, Windows 7 SP1 .. 11 (needs .NET Framework 4.8)
+#   VStudioCleaner-X.Y.Z-setup.exe      Inno Setup installer, Windows 7 SP1 .. 11
+#   VStudioCleaner-X.Y.Z.msix           Windows 10 1809+ / 11  (only when signing secrets are set)
+#   msix-signing.cer                    public cert to trust a self-signed MSIX
+#   SHA256SUMS.txt
+#
+# Optional secrets for the MSIX (see installer/new-msix-cert.ps1):
+#   MSIX_CERT_PFX_BASE64, MSIX_CERT_PASSWORD
+
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)build, ex: v4.5.1'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      PROJECT: VStudioCleaner\VStudioCleaner.csproj
+      OUT: VStudioCleaner\bin\Release\net48
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Version from tag
+        shell: pwsh
+        run: |
+          $ver = $env:TAG -replace '^[vV]', ''
+          if ($ver -notmatch '^\d+\.\d+(\.\d+)?$') { throw "Tag '$env:TAG' is not vX.Y[.Z]" }
+          $csprojVer = ([xml](Get-Content $env:PROJECT)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+          if ($csprojVer -ne $ver) { Write-Warning "csproj <Version> is '$csprojVer' but tag is '$ver' - building as $ver (run set-version to keep them in sync)." }
+          "VERSION=$ver" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build (net48, AnyCPU)
+        shell: pwsh
+        run: |
+          msbuild $env:PROJECT -restore -m -nologo -v:minimal `
+            -p:Configuration=Release -p:Version=$env:VERSION -p:ContinuousIntegrationBuild=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem $env:OUT
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          $stage = "stage\VStudioCleaner"
+          New-Item -ItemType Directory -Force $stage, dist | Out-Null
+          Copy-Item "$env:OUT\VStudioCleaner.exe", "$env:OUT\VStudioCleaner.exe.config", readme.md $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\VStudioCleaner-$env:VERSION-portable.zip" -Force
+
+      - name: Installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup 6 (ISCC.exe) not found' }
+          & $iscc /Qp "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD\$env:OUT" "/DOutputDir=$PWD\dist" installer\VStudioCleaner.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: MSIX (signed)
+        # Windows PowerShell 5.1 for System.Drawing (logo generation).
+        shell: powershell
+        env:
+          MSIX_CERT_PFX_BASE64: ${{ secrets.MSIX_CERT_PFX_BASE64 }}
+          MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:MSIX_CERT_PFX_BASE64) {
+            Write-Host '::warning::MSIX skipped - set secrets MSIX_CERT_PFX_BASE64 and MSIX_CERT_PASSWORD (see installer/new-msix-cert.ps1).'
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'msix-signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MSIX_CERT_PFX_BASE64))
+          try {
+            $pw = ConvertTo-SecureString $env:MSIX_CERT_PASSWORD -AsPlainText -Force
+            .\installer\build-msix.ps1 -Version $env:VERSION -SourceDir $env:OUT -OutputDir dist -CertPath $pfx -CertPassword $pw
+            # Public part of the cert so users can trust a self-signed package.
+            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $env:MSIX_CERT_PASSWORD)
+            [IO.File]::WriteAllBytes('dist\msix-signing.cer', $cert.Export('Cert'))
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Out-File dist\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VStudioCleaner-${{ env.VERSION }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          ## Downloads
+          | File | For |
+          |------|-----|
+          | ``VStudioCleaner-$env:VERSION-setup.exe`` | Installer - Windows 7 SP1, 8.1, 10, 11 |
+          | ``VStudioCleaner-$env:VERSION-portable.zip`` | No install - unzip and run ``VStudioCleaner.exe`` |
+          | ``VStudioCleaner-$env:VERSION.msix`` | Windows 10 1809+ / 11 package (if present) |
+
+          Requires Microsoft [.NET Framework 4.8](https://dotnet.microsoft.com/download/dotnet-framework/net48) (built into Windows 10 1903+ and 11).
+          "@
+          $files = Get-ChildItem dist -File | ForEach-Object FullName
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @files --clobber
+          } else {
+            gh release create $env:TAG @files --title "VStudio Cleaner $env:TAG" --notes $notes --generate-notes --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

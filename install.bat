@@ -15,18 +15,18 @@ rmdir /s %prog%\bin  2> nul
 
 @echo.
 @echo ---- Build Release %prog% 
-%msbuild% %prog%.sln -p:Configuration="Release";Platform=x64 -verbosity:minimal  -detailedSummary:True
+%msbuild% %prog%.sln -restore -p:Configuration=Release -verbosity:minimal  -detailedSummary:True
 
 @echo.
 @echo ---- Build done 
-if not exist "%prog%\bin\x64\Release\%prog%.exe" (
-   echo Failed to build %prog%\bin\x64\Release\%prog%.exe
+if not exist "%prog%\bin\Release\net48\%prog%.exe" (
+   echo Failed to build %prog%\bin\Release\net48\%prog%.exe
    goto _end
 )
  
 @echo ---- Copy Release to %bindir%
-copy  %prog%\bin\x64\Release\%prog%.exe %bindir%\%prog%.exe
-ld -hp   %prog%\bin\x64\Release\%prog%.exe %bindir%\%prog%.exe
+copy  %prog%\bin\Release\net48\%prog%.exe %bindir%\%prog%.exe
+ld -hp   %prog%\bin\Release\net48\%prog%.exe %bindir%\%prog%.exe
 
 @rem play happy tone
 rundll32.exe cmdext.dll,MessageBeepStub

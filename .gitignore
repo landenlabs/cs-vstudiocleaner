@@ -16,3 +16,10 @@ obj/
 .obj
 .exe
 
+
+# build output
+bin/
+**/bin/
+dist/
+stage/
+

@@ -85,12 +85,7 @@ namespace VStudioCleaner_ns
 
             infoLbl.Visible = false;
             infoLbl.Text =
-#if ANYCPU
-#warning "Switch compiler target from Any CPU to x86 or x64 to enable deletion to Recycle Bin."
-            "Right click on items to explorer or remove from list before pressing Delete Files.\n Delete Files will permanently delete selected items and NOT move to Recycle Bin";
-#else
             "Right click on items to explorer or remove from list before pressing Delete Files.  Delete Files will move selected items to recycle bin.";
-#endif
 
             this.Text = paths;
             this.filesListview.ListViewItemSorter = new ListViewColumnSorter(ListViewColumnSorter.SortDataType.eAuto);
@@ -106,6 +101,27 @@ namespace VStudioCleaner_ns
 		{
 			if( disposing )
 			{
+                // Ask the scan thread to stop; it is a background thread so it can not keep the process alive.
+                cancel = true;
+
+                if (timer != null)
+                {
+                    timer.Stop();
+                    timer.Tick -= fileScanTimer_Tick;
+                    timer.Dispose();
+                    timer = null;
+                }
+
+                ClearIconBar();
+
+                // hiddenFiles is not parented to the form, so it is not disposed with the other controls.
+                if (hiddenFiles != null)
+                {
+                    hiddenFiles.Items.Clear();
+                    hiddenFiles.Dispose();
+                    hiddenFiles = null;
+                }
+
 				if(components != null)
 				{
 					components.Dispose();
@@ -639,12 +655,20 @@ namespace VStudioCleaner_ns
         #endregion
 
         #region ==== Thread to Locate Files
-        bool working = false;
-        bool isScanDone = false;
-        bool cancel = false;
+        // Shared between the UI thread and the scan thread: volatile so the JIT can not
+        // cache them in a register (e.g. 'cancel' polled inside the recursive folder walk).
+        volatile bool working = false;
+        volatile bool isScanDone = false;
+        volatile bool cancel = false;
         const int sSizeCol = 4;
         const int sStatusCol = 5;
         bool haveReadOnly = false;
+        bool limitReached = false;     // UI thread only
+
+        /// <summary>
+        /// Set by command line '@delete': press the Delete Files button once the scan completes.
+        /// </summary>
+        public bool PressDeleteWhenScanDone { get; set; }
 
         Queue InfoQueue = new Queue();
 
@@ -704,7 +728,7 @@ namespace VStudioCleaner_ns
                         else
                         {
                             excludeList.Add(action);
-                            patternAndWhy.Add(action, why);
+                            AddPatternWhy(action, why);
                         }
                     }
                     else
@@ -714,7 +738,7 @@ namespace VStudioCleaner_ns
                         {
                             string d = action.TrimEnd('\\');
                             subDirList.Add(d);
-                            patternAndWhy.Add(d, why);
+                            AddPatternWhy(d, why);
                         }
                         else
                         {
@@ -722,7 +746,7 @@ namespace VStudioCleaner_ns
                                 extList.Add(action);
                             else
                                 patternList.Add(action);
-                            patternAndWhy.Add(action, why);
+                            AddPatternWhy(action, why);
                         }
                     }
                 }
@@ -734,14 +758,33 @@ namespace VStudioCleaner_ns
             ProgressMon.Minimum = 0;
             ProgressMon.Maximum = 100;
             haveReadOnly = false;
+            isScanDone = false;
+            cancel = false;
 
+            // Background thread so an in-progress scan can never keep the process alive after the UI exits.
 			thread = new Thread(new ThreadStart(scanFilesThread));
+            thread.IsBackground = true;
+            thread.Name = "FileScan";
 			thread.Start();
-			timer = new Timer();
-			timer.Tick+=new EventHandler(fileScanTimer_Tick);
-			timer.Interval = 1000;
+
+            if (timer == null)
+            {
+                timer = new Timer();
+                timer.Tick += new EventHandler(fileScanTimer_Tick);
+            }
+			timer.Interval = 250;
 			timer.Enabled = true;
 		}
+
+        /// <summary>
+        /// Same pattern may appear in more than one filter (ex: ".pdb" twice), first one wins.
+        /// Dictionary.Add would throw and abort the scan before it started.
+        /// </summary>
+        private void AddPatternWhy(string pattern, WhyInfo why)
+        {
+            if (!patternAndWhy.ContainsKey(pattern))
+                patternAndWhy.Add(pattern, why);
+        }
 
         private void ThreadWorking(bool w)
         {
@@ -753,6 +796,12 @@ namespace VStudioCleaner_ns
             this.closeBtn.Enabled = !w;
             this.DelFilesBtn.Enabled = !w;
             this.exportBtn.Enabled = !w;
+
+            // Deletion runs on the UI thread and pumps messages (Application.DoEvents) so Stop works.
+            // Block the other entry points that modify the list so they can not re-enter mid operation.
+            this.filesListview.ContextMenu = w ? null : this.FileListContextMenu;
+            this.iconBar.Enabled = !w;
+            this.selFilterBox.Enabled = !w;
 
             UpdateColumnWidths();
         }
@@ -774,14 +823,31 @@ namespace VStudioCleaner_ns
             }
         }
 
-        private string errorMsg;
+        private volatile string errorMsg = string.Empty;
+
+        /// <summary>
+        /// Junctions and symbolic links are not followed. Following them can loop forever
+        /// (junction to a parent folder) or list files outside the selected path for deletion
+        /// (ex: a 'bin' folder containing a junction to another drive).
+        /// </summary>
+        private static bool IsReparsePoint(string path)
+        {
+            try
+            {
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch
+            {
+                return true;   // can not inspect it, do not walk into it.
+            }
+        }
 
 		private void scanFilesThread()
 		{
 			try
 			{
                 errorMsg = string.Empty;
-                cancel = false;
+                // Note: do not reset 'cancel' here, the UI thread may already have requested a stop.
                 foreach (string path in this.pathList.Split(';'))
                 {
                     if (Directory.Exists(path))
@@ -925,16 +991,31 @@ namespace VStudioCleaner_ns
                 }
             }
 
-			string[] directories = Directory.GetDirectories(folder);
+            string[] directories;
+            try
+            {
+                directories = Directory.GetDirectories(folder);
+            }
+            catch (Exception e)
+            {
+                // Access denied, path too long, ... skip this folder but keep scanning the rest.
+                System.Diagnostics.Debug.WriteLine(e.Message);
+                return;
+            }
+
 			foreach (string directory in directories)
 			{
+                if (this.cancel)
+                    return;
+                if (IsReparsePoint(directory))
+                    continue;
 				try
 				{
 					WalkFolder(directory);
 				}
 				catch (Exception e)
 				{
-					Console.Write(e);
+					System.Diagnostics.Debug.WriteLine(e.Message);
 				}
 			}
 		}
@@ -942,12 +1023,23 @@ namespace VStudioCleaner_ns
         public ArrayList GetAllFiles(string path)
         {
             ArrayList result = new ArrayList();
-            result.AddRange(Directory.GetFiles(path, "*"));
-            string[] directories = Directory.GetDirectories(path);
-            foreach (string directory in directories)
+            if (this.cancel)
+                return result;
+            try
             {
-                result.Add(directory); 
-                result.AddRange(GetAllFiles(directory));
+                result.AddRange(Directory.GetFiles(path, "*"));
+                string[] directories = Directory.GetDirectories(path);
+                foreach (string directory in directories)
+                {
+                    if (IsReparsePoint(directory))
+                        continue;
+                    result.Add(directory);
+                    result.AddRange(GetAllFiles(directory));
+                }
+            }
+            catch (Exception e)
+            {
+                System.Diagnostics.Debug.WriteLine(e.Message);
             }
             return result;
         }
@@ -992,14 +1084,29 @@ namespace VStudioCleaner_ns
 		{
             ProgressMon.Value = (ProgressMon.Value + 1) % 100;
 
-            lock(InfoQueue.SyncRoot)
+            // Sample the thread state BEFORE draining the queue. The scan thread clears 'working'
+            // only after its last Enqueue, so if it is clear now, everything is already queued.
+            // (Sampling after the drain could stop the timer with the final items still queued.)
+            bool scanFinished = !working;
+
+            // Drain under the lock but build the ListView items outside it so the scan thread
+            // is never blocked behind UI work.
+            FileWhy[] batch;
+            lock (InfoQueue.SyncRoot)
+            {
+                batch = new FileWhy[InfoQueue.Count];
+                InfoQueue.CopyTo(batch, 0);
+                InfoQueue.Clear();
+            }
+
             {
                 this.filesListview.BeginUpdate();
-				while (InfoQueue.Count > 0)
+				foreach (FileWhy fw in batch)
             	{
-					//get the string info
-                    FileWhy fw = InfoQueue.Dequeue() as FileWhy;
-					
+                    // Scan thread may queue a few more items before it sees 'cancel', ignore them.
+                    if (limitReached)
+                        break;
+
 					//create the listviewitem
                     ListViewItem item = filesListview.Items.Add(fw.why.why);  // 0
                     item.SubItems.Add(Path.GetDirectoryName(fw.file));    // 1
@@ -1066,6 +1173,7 @@ namespace VStudioCleaner_ns
                         item.SubItems.Add(" ");  // ext
                         item.SubItems.Add("0");  // size
                         item.SubItems.Add(" ");  // status
+                        limitReached = true;
                         stopBtn_Click(null, EventArgs.Empty);
                         break;
                     }
@@ -1076,9 +1184,9 @@ namespace VStudioCleaner_ns
                 this.filesListview.EndUpdate();
             }
 
-            if (!working)
+            if (scanFinished)
             {
-                ThreadWorking(working);
+                ThreadWorking(false);
                 timer.Stop();
 
                 if (isScanDone)
@@ -1095,6 +1203,16 @@ namespace VStudioCleaner_ns
                     {
                         DelFilesBtn.Enabled = exportBtn.Enabled = closeBtn.Enabled  = true;
                         infoLbl.Visible = true;
+
+                        if (PressDeleteWhenScanDone)
+                        {
+                            // Command line '@delete': press Delete Files (still asks for confirmation).
+                            PressDeleteWhenScanDone = false;
+                            UpdateIconBar();
+                            readonlyCk.Visible = this.haveReadOnly;
+                            BeginInvoke(new Action(() => deleteBtn_Click(this, EventArgs.Empty)));
+                            return;
+                        }
                     }
                     else
                     {
@@ -1116,9 +1234,30 @@ namespace VStudioCleaner_ns
         /// <summary>
         /// Clean and Populate icon bar with latest item counts by 'why' classification.
         /// </summary>
+        /// <summary>
+        /// Controls.Clear() only un-parents controls, it does not dispose them. Each 'why' button
+        /// owns a window handle and a cloned ContextMenu (menu handle), and the ToolTip keeps a
+        /// reference to it, so they must be released explicitly or they leak on every refresh.
+        /// </summary>
+        private void ClearIconBar()
+        {
+            while (this.iconBar.Controls.Count > 0)
+            {
+                Control ctrl = this.iconBar.Controls[0];
+                this.iconBar.Controls.RemoveAt(0);
+                this.toolTip.SetToolTip(ctrl, null);
+                ctrl.Click -= whyButton_Click;
+                ContextMenu menu = ctrl.ContextMenu;
+                ctrl.ContextMenu = null;
+                if (menu != null)
+                    menu.Dispose();
+                ctrl.Dispose();
+            }
+        }
+
         private void UpdateIconBar()
         {
-            this.iconBar.Controls.Clear();
+            ClearIconBar();
 
             foreach (WhyInfo why in whyCnt.Keys)
             {
@@ -1224,24 +1363,30 @@ namespace VStudioCleaner_ns
 
         public void DeleteFiles()
         {
-            ThreadWorking(true);
-            cancel = false;
-			DelFilesBtn.Enabled = exportBtn.Enabled = closeBtn.Enabled = false;
-            ProgressMon.Minimum = 0;
-            ProgressMon.Maximum = filesListview.Items.Count + 1;
-
             DeleteFiles(false);
-
-            ThreadWorking(false);
         }
 
 		private void DeleteFiles(bool onlySelected)
 		{
+            if (working)
+                return;     // scan or another delete still running
+
+            int itemCnt = onlySelected ? this.filesListview.SelectedItems.Count : this.filesListview.Items.Count;
+            if (itemCnt == 0)
+                return;
+
+            // Reset for every delete (previously only the 'Delete Files' button reset it, so after
+            // pressing Stop once, 'Delete NOW' and 'Delete why group' silently did nothing).
+            cancel = false;
+            ThreadWorking(true);
+            ProgressMon.Minimum = 0;
+            ProgressMon.Maximum = itemCnt;
+            ProgressMon.Value = 0;
+
             this.filesListview.BeginUpdate();
             try
 			{
                 bool anyDir = false;
-                int itemCnt = onlySelected ? this.filesListview.SelectedItems.Count : this.filesListview.Items.Count;
                 int fileIdx = 0;
 
                 // Delete files.
@@ -1259,7 +1404,7 @@ namespace VStudioCleaner_ns
 					{
                         if (item.SubItems[sStatusCol].Text != "dir")
                         {
-                            ProgressMon.Value = (++fileIdx * ProgressMon.Maximum / itemCnt);
+                            ProgressMon.Value = Math.Min(++fileIdx, ProgressMon.Maximum);
 
                             string filePath = item.Tag as string;
                             FileInfo fileInfo = new FileInfo(filePath);
@@ -1269,11 +1414,7 @@ namespace VStudioCleaner_ns
                                 File.SetAttributes(filePath, fileInfo.Attributes ^ FileAttributes.ReadOnly);
                             }
 
-#if ANYCPU
-                            File.Delete(filePath);
-#else
                             RecycleFile.DeleteFile(filePath);
-#endif
                             RemoveFileFromList(item);
                         }
                         else
@@ -1304,7 +1445,7 @@ namespace VStudioCleaner_ns
                     // Delete Directories
                     foreach (ListViewItem item in filesListview.Items)
                     {
-                        if (onlySelected && filesListview.SelectedItems.Contains(item) == false)
+                        if (onlySelected && item.Selected == false)
                             continue;
 
                         // Allow window event such as pressing cancel button to get processed.
@@ -1318,15 +1459,11 @@ namespace VStudioCleaner_ns
                         {
                             if (item.SubItems[sStatusCol].Text == "dir")
                             {
-                                ProgressMon.Value = ((++dirIdx + fileIdx) * ProgressMon.Maximum / itemCnt);
+                                ProgressMon.Value = Math.Min(++dirIdx + fileIdx, ProgressMon.Maximum);
 
                                 if (Directory.Exists(item.Tag as string))
                                 {
-#if ANYCPU
-                                    Directory.Delete(item.Tag as string);
-#else
                                     RecycleFile.DeleteFile(item.Tag as string);
-#endif
                                 }
                                 RemoveFileFromList(item);
                             }
@@ -1346,22 +1483,22 @@ namespace VStudioCleaner_ns
 			}
 			finally
 			{
+                // EndUpdate must be in the finally: the cancel path 'return's out of the loops
+                // and previously skipped it, leaving the ListView frozen (never repainted).
+                this.filesListview.EndUpdate();
                 ThreadWorking(false);
 
                 if (cancel || filesListview.Items.Count > 0)
 				{
                     DelFilesBtn.Enabled = exportBtn.Enabled = closeBtn.Enabled = true;
 					ProgressMon.Visible = false;
-					ProgressMon.Minimum = 0;
-                    ProgressMon.Maximum = filesListview.Items.Count + 1;
 				}
 				else
 				{
 					infoLbl.Text = "Done deleting files";
 				}
+                UpdateIconBar();
 			}
-            this.filesListview.EndUpdate();
-            UpdateIconBar();
         }
 
         private void RemoveFromTotals(ListViewItem item)
@@ -1369,12 +1506,10 @@ namespace VStudioCleaner_ns
             if (item.SubItems[sStatusCol].Text != "dir")
                 TotalFiles--;
 
-            try
-            {
-                if (item.SubItems[sSizeCol].Text != null)
-                    TotalBytes -= int.Parse(item.SubItems[sSizeCol].Text);
-            }
-            catch { }
+            // long, not int: files over 2 GB made int.Parse throw and the totals silently drift.
+            long size;
+            if (long.TryParse(item.SubItems[sSizeCol].Text, out size))
+                TotalBytes -= size;
 
             totalBytesLabel.Text = FormatSize(TotalBytes);
             totalFilesLabel.Text = TotalFiles.ToString();
@@ -1385,12 +1520,9 @@ namespace VStudioCleaner_ns
             // if (item.SubItems[sStatusCol].Text != "dir")
                 TotalFiles++;
 
-            try
-            {
-                if (item.SubItems[sSizeCol].Text != null)
-                    TotalBytes += int.Parse(item.SubItems[sSizeCol].Text);
-            }
-            catch { }
+            long size;
+            if (long.TryParse(item.SubItems[sSizeCol].Text, out size))
+                TotalBytes += size;
 
             totalBytesLabel.Text = FormatSize(TotalBytes);
             totalFilesLabel.Text = TotalFiles.ToString();
@@ -1401,8 +1533,10 @@ namespace VStudioCleaner_ns
 		{
             RemoveFromTotals(item);
 
+            // The 'Limit' marker row has no WhyInfo; whyCnt[null] threw ArgumentNullException.
             WhyInfo why = item.SubItems[0].Tag as WhyInfo;
-            whyCnt[why] -= 1;
+            if (why != null && whyCnt.ContainsKey(why) && whyCnt[why] > 0)
+                whyCnt[why] -= 1;
             // UpdateIconBar();
 
             filesListview.Items.Remove(item);
@@ -1515,7 +1649,8 @@ namespace VStudioCleaner_ns
             {
                 ListViewItem item = filesListview.SelectedItems[0];
                 string dir = Path.GetDirectoryName(item.Tag as string);
-                System.Diagnostics.Process.Start("explorer.exe", dir);
+                // Process.Start returns a Process holding a native process handle, release it.
+                using (System.Diagnostics.Process.Start("explorer.exe", "\"" + dir + "\"")) { }
             }
         }
 
@@ -1525,7 +1660,7 @@ namespace VStudioCleaner_ns
             {
                 ListViewItem item = filesListview.SelectedItems[0];
                 string dir = Path.GetDirectoryName(item.Tag as string);
-                System.Diagnostics.Process.Start("cmd.exe", "/k cd \"" + dir + "\"");
+                using (System.Diagnostics.Process.Start("cmd.exe", "/k cd /d \"" + dir + "\"")) { }
             }
         }
         #endregion
@@ -1553,6 +1688,10 @@ namespace VStudioCleaner_ns
         /// </summary>
         private void ColumnClick(object sender, ColumnClickEventArgs e)
         {
+            // Directory deletion relies on a descending sort; do not let a re-entrant click change it.
+            if (working)
+                return;
+
             ListView listView = sender as ListView;
             ListViewColumnSorter sorter = listView.ListViewItemSorter as ListViewColumnSorter;
 
@@ -1596,8 +1735,9 @@ namespace VStudioCleaner_ns
             if (this.exportCsvDialog.ShowDialog() == DialogResult.OK)
             {
                 String filePath = this.exportCsvDialog.FileName;
-                TextWriter writer = new StreamWriter(filePath);
-
+                // using: the file handle was leaked (and the file left locked) if a write threw.
+                using (TextWriter writer = new StreamWriter(filePath))
+                {
                 string txtLine = string.Empty;
                 foreach (ColumnHeader ch in filesListview.Columns)
                 {
@@ -1619,8 +1759,7 @@ namespace VStudioCleaner_ns
 
                     writer.WriteLine(txtLine);
                 }
-
-                writer.Close();
+                }
 
                 infoLbl.Text = "Saved list to file:" + filePath;
             }
@@ -1631,17 +1770,15 @@ namespace VStudioCleaner_ns
             this.Close();
         }
 
-        bool isSearching = false;
         bool stopSearch = false;
         private void selFilterBox_TextChanged(object sender, EventArgs e)
         {
             if (selFilterBox.Text.Length == 0 || selFilterBox.Text == "*")
                 return;     // ignore empty filter or all match filter.
 
-            stopSearch = true;
-            while (isSearching)
-                Application.DoEvents();
-            
+            // FilterSelect runs synchronously on the UI thread and never pumps messages, so it can
+            // not be in progress here. (The old 'while (isSearching) Application.DoEvents();'
+            // busy-wait could only spin the CPU or re-enter event handlers.)
             filesListview.SelectedItems.Clear();
             FilterSelect();
         }
@@ -1655,7 +1792,6 @@ namespace VStudioCleaner_ns
             string[] searchList = selFilterBox.Text.Split(';');
 
             filesListview.BeginUpdate();
-            isSearching = true;
             stopSearch = false;
 
             foreach (string searchFor in searchList)
@@ -1686,7 +1822,6 @@ namespace VStudioCleaner_ns
             }
 
             filesListview.EndUpdate();
-            isSearching = false;
             doSelectChange = true;
         }
 

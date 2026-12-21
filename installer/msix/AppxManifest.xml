@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Template: build-msix.ps1 replaces __VERSION__ (X.Y.Z.0) and __PUBLISHER__ (signing cert subject). -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity Name="LanDenLabs.VStudioCleaner"
+            Publisher="__PUBLISHER__"
+            Version="__VERSION__"
+            ProcessorArchitecture="neutral" />
+
+  <Properties>
+    <DisplayName>VStudio Cleaner</DisplayName>
+    <PublisherDisplayName>LanDen Labs - Dennis Lang</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>Locate and delete Visual Studio temporary and build files.</Description>
+  </Properties>
+
+  <!-- MSIX needs Windows 10 1809+. Windows 7 / 8.1 users should use the setup.exe or portable zip. -->
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="VStudioCleaner"
+                 Executable="VStudioCleaner.exe"
+                 EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="VStudio Cleaner"
+                          Description="Locate and delete Visual Studio temporary and build files."
+                          BackgroundColor="transparent"
+                          Square150x150Logo="Assets\Square150x150Logo.png"
+                          Square44x44Logo="Assets\Square44x44Logo.png" />
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

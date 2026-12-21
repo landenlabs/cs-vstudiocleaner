@@ -100,16 +100,13 @@ namespace VStudioCleaner_ns
                     {
                         // Only column #2 can contain numeric strings.
                         // Try and sort as numbers.
-                        try
+                        // long + CompareTo: file sizes over 2 GB overflowed Int32.Parse and fell
+                        // back to a text sort, and 'numX - numY' could overflow.
+                        long numX, numY;
+                        if (long.TryParse(strX, out numX) && long.TryParse(strY, out numY))
                         {
-                            Int32 numX = Int32.Parse(strX);
-                            Int32 numY = Int32.Parse(strY);
-                            if (numX != 0 && numY != 0)
-                            {
-                                compareResult = numX - numY;
-                            }
+                            compareResult = numX.CompareTo(numY);
                         }
-                        catch { }
                     }
                 }
 

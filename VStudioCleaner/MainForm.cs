@@ -91,11 +91,7 @@ namespace VStudioCleaner_ns
             this.activeBookmarkTx.Text = ProductNameAndVersion();
             this.Text = ProductNameAndVersion();
 
-            // If AssemblyVersion is n.m.*, then third number is julian date with 0= 1-Jan-2000
-            DateTime buildDate = new DateTime(2000, 1, 1).AddDays(
-                System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.Build);
-
-            this.Text += "  Build:" + buildDate.ToString("dd-MMM-yyyy");
+            this.Text += "  Build:" + BuildDate();
 
             // Load previous settings saved in registry
             string appName = Application.ProductName;
@@ -139,12 +135,33 @@ namespace VStudioCleaner_ns
         {
             if (disposing)
             {
+                if (regKey != null)
+                {
+                    regKey.Dispose();   // native registry handle
+                    regKey = null;
+                }
                 if (components != null)
                 {
                     components.Dispose();
                 }
             }
             base.Dispose(disposing);
+        }
+
+        /// <summary>
+        /// Build date stamped into the assembly by the project file (AssemblyMetadata "BuildDate").
+        /// </summary>
+        public static string BuildDate()
+        {
+            foreach (System.Reflection.AssemblyMetadataAttribute attr in
+                System.Reflection.Assembly.GetExecutingAssembly().GetCustomAttributes(typeof(System.Reflection.AssemblyMetadataAttribute), false))
+            {
+                DateTime date;
+                if (attr.Key == "BuildDate" && DateTime.TryParse(attr.Value, System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.None, out date))
+                    return date.ToString("dd-MMM-yyyy", System.Globalization.CultureInfo.InvariantCulture);
+            }
+            return File.GetLastWriteTime(Application.ExecutablePath).ToString("dd-MMM-yyyy", System.Globalization.CultureInfo.InvariantCulture);
         }
 
         protected override void OnClosing(CancelEventArgs e)
@@ -740,24 +757,12 @@ namespace VStudioCleaner_ns
                 this.LocateFilesBtn_Click(null, EventArgs.Empty);
         }
 
-        void fileScan_Load(object sender, EventArgs e)
-        {
-            if (this.cmdDelete)
-                Application.Idle += new EventHandler(OnFileScanLoaded); 
-        }
-
-        public void OnFileScanLoaded(object sender, EventArgs args)
-        {
-            // FileScan fully loaded - must remove idle handler
-            Application.Idle -= new EventHandler(OnLoaded);
-
-            if (this.cmdDelete)
-            {
-                // Pess delete ?
-                FileScan fileScan = (FileScan)sender;
-                fileScan.DeleteFiles();
-            }
-        }
+        // Note: the old '@delete' support hooked Application.Idle from FileScan.Load, then
+        //  - removed the wrong handler (OnLoaded), so the idle handler was never unhooked and ran on
+        //    every idle message for the life of the app (and kept the FileScan form alive), and
+        //  - cast the Idle 'sender' (the UI Thread object) to FileScan -> InvalidCastException.
+        // It also fired before the background scan had finished. FileScan.PressDeleteWhenScanDone
+        // replaces it: the Delete button is pressed (with its confirmation) once the scan completes.
 
         /// <summary>
         /// The main entry point for the application.
@@ -765,7 +770,10 @@ namespace VStudioCleaner_ns
         [STAThread]
         static void Main(string[] cmdLineArgs)
         {
-            Application.Run(new MainForm(cmdLineArgs));
+            using (MainForm mainForm = new MainForm(cmdLineArgs))
+            {
+                Application.Run(mainForm);
+            }
         }
 
         #region ==== Manage registry to save and restore application settings
@@ -798,11 +806,16 @@ namespace VStudioCleaner_ns
             string[] bmKeyNames = this.regKey.GetSubKeyNames();
             foreach (string bmKeyName in bmKeyNames)
             {
-                RegistryKey bmKey = this.regKey.CreateSubKey(bmKeyName);
-                ListViewItem bmItem = this.bookmarkList.Items.Add(bmKeyName);
+                // using: one registry handle per bookmark was leaked on every start.
+                using (RegistryKey bmKey = this.regKey.OpenSubKey(bmKeyName, false))
+                {
+                    if (bmKey == null)
+                        continue;
+                    ListViewItem bmItem = this.bookmarkList.Items.Add(bmKeyName);
 
-                bmItem.SubItems.Add(bmKey.GetValue(keyPath, "") as string);
-                bmItem.SubItems.Add(bmKey.GetValue(keyFilter, "") as string);
+                    bmItem.SubItems.Add(bmKey.GetValue(keyPath, "") as string);
+                    bmItem.SubItems.Add(bmKey.GetValue(keyFilter, "") as string);
+                }
             }
 
             string lastBm = this.regKey.GetValue(lastBookmark, "") as string;
@@ -828,10 +841,15 @@ namespace VStudioCleaner_ns
             try
             {
                 string appName = Application.ProductName;
-                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\" + appName);
+                // Release the old handle before replacing it (it was leaked here on every close).
+                if (this.regKey != null)
+                    this.regKey.Dispose();
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\" + appName, false);
                 this.regKey = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\" + appName);
             }
             catch { }
+            if (this.regKey == null)
+                return;
 
             this.regKey.SetValue(keyPath, this.FolderBox.Text);
             int tagCnt = this.filterListView.Items.Count;
@@ -856,9 +874,13 @@ namespace VStudioCleaner_ns
 
             foreach (ListViewItem bmItem in this.bookmarkList.Items)
             {
-                RegistryKey bmKey = this.regKey.CreateSubKey(bmItem.Text);
-                bmKey.SetValue(keyPath, bmItem.SubItems[1].Text);
-                bmKey.SetValue(keyFilter, bmItem.SubItems[2].Text);
+                if (bmItem.SubItems.Count < 3)
+                    continue;
+                using (RegistryKey bmKey = this.regKey.CreateSubKey(bmItem.Text))
+                {
+                    bmKey.SetValue(keyPath, bmItem.SubItems[1].Text);
+                    bmKey.SetValue(keyFilter, bmItem.SubItems[2].Text);
+                }
             }
 
             if (activeBookmarkTx.Text.Length != 0)
@@ -915,14 +937,20 @@ namespace VStudioCleaner_ns
             RegistryKey regcmd = null;
             try
             {
+                // Use the exe path, not Environment.CommandLine: the command line also contains any
+                // arguments this instance was started with (ex: "c:\dir @locate"), which were
+                // then baked into the Explorer verb.
+                string exePath = Application.ExecutablePath;
                 regmenu = Registry.ClassesRoot.CreateSubKey(RegShell);
                 if (regmenu != null)
+                {
                     regmenu.SetValue("", "Clear using " + appName);
+                    regmenu.SetValue("Icon", exePath);
+                    regmenu.SetValue("MUIVerb", "VStudioCleaner");      // &Open, ...
+                }
                 regcmd = Registry.ClassesRoot.CreateSubKey(Command);
                 if (regcmd != null)
-                    regcmd.SetValue("", Environment.CommandLine + "\"%1\"" + " @locate");
-                regmenu.SetValue("Icon", Environment.CommandLine.Trim().Replace("\"", ""));
-                regmenu.SetValue("MUIVerb", "VStudioCleaner");      // &Open, ...
+                    regcmd.SetValue("", "\"" + exePath + "\" \"%1\" @locate");
             }
             catch (Exception ex)
             {
@@ -985,7 +1013,7 @@ namespace VStudioCleaner_ns
             regEditKey.Close();
 
             // Launch RegEdit which will default at the last place it was (our stuff).
-            System.Diagnostics.Process.Start("regedit.exe");
+            StartProcess("regedit.exe");
         }
 
         private void openRegistry_Click(object sender, EventArgs e)
@@ -1001,7 +1029,22 @@ namespace VStudioCleaner_ns
             regEditKey.Close();
 
             // Launch RegEdit which will default at the last place it was (our stuff).
-            System.Diagnostics.Process.Start("regedit.exe");
+            StartProcess("regedit.exe");
+        }
+
+        /// <summary>
+        /// Start a process and release the native process handle Process.Start returns.
+        /// </summary>
+        internal static void StartProcess(string fileName)
+        {
+            try
+            {
+                using (System.Diagnostics.Process.Start(fileName)) { }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Unable to start " + fileName + "\n" + ex.Message);
+            }
         }
 
         #endregion
@@ -1121,8 +1164,9 @@ namespace VStudioCleaner_ns
         {
             ArrayList arrayList = LocateFiles();
             FileScan fileScan = new FileScan(FolderBox.Text, arrayList, limitLocateTo1000.Checked?1000:-1);
-            fileScan.Load += new EventHandler(fileScan_Load);
-            fileScan.Show(this);    // non-modal since I hate modal dialogs.
+            fileScan.PressDeleteWhenScanDone = this.cmdDelete;
+            this.cmdDelete = false;  // command line request only applies to the first scan
+            fileScan.Show(this);    // non-modal since I hate modal dialogs (modeless forms dispose on close).
         }
 
         private ArrayList LocateFiles()
@@ -1183,12 +1227,14 @@ namespace VStudioCleaner_ns
             }
             catch { }
 #if true
-            FolderBrowserDialogEx folderDlgEx = new FolderBrowserDialogEx();
-            folderDlgEx.ShowNewFolderButton = false;
-            folderDlgEx.SelectedPath = this.pathDialog.SelectedPath;
-            if (folderDlgEx.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+            using (FolderBrowserDialogEx folderDlgEx = new FolderBrowserDialogEx())
             {
-                SetPath(folderDlgEx.SelectedPath);
+                folderDlgEx.ShowNewFolderButton = false;
+                folderDlgEx.SelectedPath = this.pathDialog.SelectedPath;
+                if (folderDlgEx.ShowDialog(this) == System.Windows.Forms.DialogResult.OK)
+                {
+                    SetPath(folderDlgEx.SelectedPath);
+                }
             }
 #else
             if (this.pathDialog.ShowDialog() == DialogResult.OK)
@@ -1490,27 +1536,33 @@ namespace VStudioCleaner_ns
                     }
                 }
 
+                // Forms shown with ShowDialog() are NOT disposed when closed (unlike Show()),
+                // so every edit leaked the dialog's window, control and font handles until GC.
                 if (colHeader.Text == "Color")
                 {
-                    ColorDlg colorDlg = new ColorDlg();
-                    colorDlg.FgColor = item.ForeColor;
-                    colorDlg.BgColor = item.BackColor;
-                    if (colorDlg.ShowDialog() == DialogResult.OK)
+                    using (ColorDlg colorDlg = new ColorDlg())
                     {
-                        // item.UseItemStyleForSubItems = false;
-                        item.ForeColor = colorDlg.FgColor;
-                        item.BackColor = colorDlg.BgColor;
+                        colorDlg.FgColor = item.ForeColor;
+                        colorDlg.BgColor = item.BackColor;
+                        if (colorDlg.ShowDialog(this) == DialogResult.OK)
+                        {
+                            // item.UseItemStyleForSubItems = false;
+                            item.ForeColor = colorDlg.FgColor;
+                            item.BackColor = colorDlg.BgColor;
+                        }
                     }
                 }
                 else
                 {
-                    FieldBox fieldBox = new FieldBox();
-                    fieldBox.FieldText = item.SubItems[colIdx].Text;
-                    fieldBox.Location = listView.PointToScreen(item.SubItems[colIdx].Bounds.Location);
-
-                    if (fieldBox.ShowDialog() == DialogResult.OK)
+                    using (FieldBox fieldBox = new FieldBox())
                     {
-                        item.SubItems[colIdx].Text = fieldBox.FieldText;
+                        fieldBox.FieldText = item.SubItems[colIdx].Text;
+                        fieldBox.Location = listView.PointToScreen(item.SubItems[colIdx].Bounds.Location);
+
+                        if (fieldBox.ShowDialog(this) == DialogResult.OK)
+                        {
+                            item.SubItems[colIdx].Text = fieldBox.FieldText;
+                        }
                     }
                 }
             }
@@ -1550,8 +1602,8 @@ namespace VStudioCleaner_ns
             if (this.exportCsvDialog.ShowDialog() == DialogResult.OK)
             {
                 String filePath = this.exportCsvDialog.FileName;
-                TextWriter writer = new StreamWriter(filePath);
-
+                using (TextWriter writer = new StreamWriter(filePath))
+                {
                 string txtLine = string.Empty;
                 foreach (ColumnHeader ch in listView.Columns)
                 {
@@ -1573,8 +1625,7 @@ namespace VStudioCleaner_ns
 
                     writer.WriteLine(txtLine);
                 }
-
-                writer.Close();
+                }
 
                 InfoHelp.Text = "Saved list to file:" + filePath;
             }

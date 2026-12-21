@@ -109,7 +109,7 @@ namespace VStudioCleaner_ns
         // Helpers
         private void BecomePrinterBrowser()
         {
-            _uiFlags += BrowseFlags.BIF_BROWSEFORPRINTER;
+            _uiFlags |= BrowseFlags.BIF_BROWSEFORPRINTER;
             Description = "Select a printer:";
             PInvoke.Shell32.SHGetSpecialFolderLocation(IntPtr.Zero, CSIDL.PRINTERS, ref this._rootFolderLocation);
             ShowNewFolderButton = false;
@@ -118,7 +118,7 @@ namespace VStudioCleaner_ns
 
         private void BecomeComputerBrowser()
         {
-            _uiFlags += BrowseFlags.BIF_BROWSEFORCOMPUTER;
+            _uiFlags |= BrowseFlags.BIF_BROWSEFORCOMPUTER;
             Description = "Select a computer:";
             PInvoke.Shell32.SHGetSpecialFolderLocation(IntPtr.Zero, CSIDL.NETWORK, ref this._rootFolderLocation);
             ShowNewFolderButton = false;
@@ -263,15 +263,15 @@ namespace VStudioCleaner_ns
             _hwndEdit = IntPtr.Zero;
             //_uiFlags = 0;
             if (_dontIncludeNetworkFoldersBelowDomainLevel)
-                _uiFlags += BrowseFlags.BIF_DONTGOBELOWDOMAIN;
+                _uiFlags |= BrowseFlags.BIF_DONTGOBELOWDOMAIN;
             if (this._newStyle)
-                _uiFlags += BrowseFlags.BIF_NEWDIALOGSTYLE;
+                _uiFlags |= BrowseFlags.BIF_NEWDIALOGSTYLE;
             if (!this._showNewFolderButton)
-                _uiFlags += BrowseFlags.BIF_NONEWFOLDERBUTTON;
+                _uiFlags |= BrowseFlags.BIF_NONEWFOLDERBUTTON;
             if (this._showEditBox)
-                _uiFlags += BrowseFlags.BIF_EDITBOX;
+                _uiFlags |= BrowseFlags.BIF_EDITBOX;
             if (this._showBothFilesAndFolders)
-                _uiFlags += BrowseFlags.BIF_BROWSEINCLUDEFILES;
+                _uiFlags |= BrowseFlags.BIF_BROWSEINCLUDEFILES;
 
 
             if (Control.CheckForIllegalCrossThreadCalls && (Application.OleRequired() != ApartmentState.STA))
@@ -325,6 +325,7 @@ namespace VStudioCleaner_ns
                 {
                     sHMalloc.Free(pidl);
                 }
+                Marshal.ReleaseComObject(sHMalloc);   // release the shell allocator COM reference
                 if (pszPath != IntPtr.Zero)
                 {
                     Marshal.FreeHGlobal(pszPath);

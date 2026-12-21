@@ -1,8 +1,30 @@
 vstudiocleaner
 
-### VStudio	Cleaner (Jan-2025)
+### VStudio Cleaner
+
+Version: <!-- VERSION -->v4.5.0  
+Released: <!-- DATE -->21-Dec-2026
 
 Please read [documentation on website](https://landenlabs.com/cs_vstudiocleaner/vstudiocleaner.html) for latest notes.
+
+## Download
+
+Get the latest build from [GitHub Releases](https://github.com/landenlabs/cs-vstudiocleaner/releases/latest):
+
+| File | For |
+|------|-----|
+| `VStudioCleaner-X.Y.Z-setup.exe` | Installer, Windows 7 SP1 / 8.1 / 10 / 11 |
+| `VStudioCleaner-X.Y.Z-portable.zip` | No install, unzip and run `VStudioCleaner.exe` |
+| `VStudioCleaner-X.Y.Z.msix` | Windows 10 1809+ / 11 package (when published) |
+
+Requires [.NET Framework 4.8](https://dotnet.microsoft.com/download/dotnet-framework/net48) (built into Windows 10 1903+ and 11).
+
+## Build / release
+
+* Build: Visual Studio 2022/2026, or `msbuild VStudioCleaner\VStudioCleaner.csproj -restore -p:Configuration=Release`
+* Release: `..\..\..\common\set-version.ps1 X.Y.Z "release notes"` bumps the version, tags and pushes;
+  `.github/workflows/release.yml` then builds the zip, installer and MSIX and publishes the GitHub Release.
+* MSIX signing: run `installer\new-msix-cert.ps1` once and add secrets `MSIX_CERT_PFX_BASE64` and `MSIX_CERT_PASSWORD`.
 
 
 ## Author / credits
@@ -165,7 +187,7 @@ active filter rules and	Path.
 ### Warning:
  
 No undo	to restore items removed from a	list or	any undo to restored DELETED files or directories.
-Deleted	files and directories will not appear in your recycle bin so you have no way to	undo your deletions. 
+Deleted files and directories are moved to the Recycle Bin (where the drive has one, network drives do not), so restore them from there.
 
 
 

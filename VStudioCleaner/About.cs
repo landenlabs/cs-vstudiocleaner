@@ -30,10 +30,7 @@ namespace VStudioCleaner_ns
 			InitializeComponent();
             titleBar.Text = mainform.ProductNameAndVersion(); 
 
-            // If AssemblyVersion is n.m.*, then third number is julian date with 0= 1-Jan-2000
-            DateTime buildDate = new DateTime(2000, 1, 1).AddDays(
-                System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.Build);
-            buildDateLb.Text = "Build " + buildDate.ToString("dd-MMM-yyyy");
+            buildDateLb.Text = "Build " + MainForm.BuildDate();
 
 			//
 			// TODO: Add any constructor code after InitializeComponent call
@@ -92,7 +89,7 @@ namespace VStudioCleaner_ns
             this.titleBar.Name = "titleBar";
             this.titleBar.Size = new System.Drawing.Size(206, 23);
             this.titleBar.TabIndex = 3;
-            this.titleBar.Text = "VStudio Cleaner v4.5 2025";
+            this.titleBar.Text = "VStudio Cleaner";   // replaced at runtime with product name + <Version> from the .csproj
             // 
             // linkLabel1
             // 
@@ -174,12 +171,12 @@ namespace VStudioCleaner_ns
         private void linkLabel1_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
         {
             LinkLabel linkLabel = sender as LinkLabel;
-            System.Diagnostics.Process.Start(linkLabel.Text);
+            MainForm.StartProcess(linkLabel.Text);
         }
 
         private void richTextBox1_LinkClicked(object sender, LinkClickedEventArgs e)
         {
-            System.Diagnostics.Process.Start(e.LinkText);
+            MainForm.StartProcess(e.LinkText);
         }
 
 	}
